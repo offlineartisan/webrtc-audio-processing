@@ -1,0 +1,137 @@
+From c5567f56baa5af3e07ad1181dbc2965bd35da560 Mon Sep 17 00:00:00 2001
+From: offlineartisan <nick@offlineartisan.com>
+Date: Wed, 23 Dec 2026 19:22:03 -0800
+Subject: [PATCH] Always write the output of the int16 processing functions
+
+The int16 versions of ProcessStream() and ProcessReverseStream() only wrote
+to `dest` if a submodule had processed the audio. Otherwise, the caller got
+the old content of `dest`, unless `src` and `dest` were the same buffer.
+
+Copy the audio in this case, and convert it if the stream formats differ. The
+float versions already do this.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ .../audio_processing/audio_processing_impl.cc | 41 ++++++++++++++++++-
+ .../audio_processing/audio_processing_impl.h  | 10 +++++
+ 2 files changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/webrtc/modules/audio_processing/audio_processing_impl.cc b/webrtc/modules/audio_processing/audio_processing_impl.cc
+index 1dfe26d..23cce75 100644
+--- a/webrtc/modules/audio_processing/audio_processing_impl.cc
++++ b/webrtc/modules/audio_processing/audio_processing_impl.cc
+@@ -536,12 +536,22 @@ void AudioProcessingImpl::InitializeLocked() {
+           formats_.api_format.reverse_input_stream().num_frames(),
+           formats_.api_format.reverse_output_stream().num_channels(),
+           formats_.api_format.reverse_output_stream().num_frames());
++      render_.converter_input = std::make_unique<ChannelBuffer<float>>(
++          formats_.api_format.reverse_input_stream().num_frames(),
++          formats_.api_format.reverse_input_stream().num_channels());
++      render_.converter_output = std::make_unique<ChannelBuffer<float>>(
++          formats_.api_format.reverse_output_stream().num_frames(),
++          formats_.api_format.reverse_output_stream().num_channels());
+     } else {
+       render_.render_converter.reset(nullptr);
++      render_.converter_input.reset(nullptr);
++      render_.converter_output.reset(nullptr);
+     }
+   } else {
+     render_.render_audio.reset(nullptr);
+     render_.render_converter.reset(nullptr);
++    render_.converter_input.reset(nullptr);
++    render_.converter_output.reset(nullptr);
+   }
+ 
+   capture_.capture_audio.reset(new AudioBuffer(
+@@ -1220,12 +1230,15 @@ int AudioProcessingImpl::ProcessStream(const int16_t* const src,
+   }
+   RETURN_ON_ERR(ProcessCaptureStreamLocked());
+   if (submodule_states_.CaptureMultiBandProcessingPresent() ||
+-      submodule_states_.CaptureFullBandProcessingActive()) {
++      submodule_states_.CaptureFullBandProcessingActive() ||
++      input_config != output_config) {
+     if (capture_.capture_fullband_audio) {
+       capture_.capture_fullband_audio->CopyTo(output_config, dest);
+     } else {
+       capture_.capture_audio->CopyTo(output_config, dest);
+     }
++  } else if (src != dest) {
++    std::copy(src, src + input_config.num_samples(), dest);
+   }
+ 
+   if (aec_dump_) {
+@@ -1618,10 +1631,36 @@ int AudioProcessingImpl::ProcessReverseStream(const int16_t* const src,
+   if (submodule_states_.RenderMultiBandProcessingActive() ||
+       submodule_states_.RenderFullBandProcessingActive()) {
+     render_.render_audio->CopyTo(output_config, dest);
++  } else if (input_config != output_config) {
++    ConvertRenderStreamFormat(src, input_config, output_config, dest);
++  } else if (src != dest) {
++    std::copy(src, src + input_config.num_samples(), dest);
+   }
+   return kNoError;
+ }
+ 
++void AudioProcessingImpl::ConvertRenderStreamFormat(
++    const int16_t* const src,
++    const StreamConfig& input_config,
++    const StreamConfig& output_config,
++    int16_t* const dest) {
++  float* const* input = render_.converter_input->channels();
++  for (size_t ch = 0; ch < input_config.num_channels(); ++ch) {
++    for (size_t i = 0; i < input_config.num_frames(); ++i) {
++      input[ch][i] = src[i * input_config.num_channels() + ch];
++    }
++  }
++  float* const* output = render_.converter_output->channels();
++  render_.render_converter->Convert(input, input_config.num_samples(), output,
++                                    output_config.num_samples());
++  for (size_t ch = 0; ch < output_config.num_channels(); ++ch) {
++    for (size_t i = 0; i < output_config.num_frames(); ++i) {
++      dest[i * output_config.num_channels() + ch] =
++          FloatS16ToS16(output[ch][i]);
++    }
++  }
++}
++
+ int AudioProcessingImpl::ProcessRenderStreamLocked() {
+   AudioBuffer* render_buffer = render_.render_audio.get();  // For brevity.
+ 
+diff --git a/webrtc/modules/audio_processing/audio_processing_impl.h b/webrtc/modules/audio_processing/audio_processing_impl.h
+index 51a2bfb..246ba84 100644
+--- a/webrtc/modules/audio_processing/audio_processing_impl.h
++++ b/webrtc/modules/audio_processing/audio_processing_impl.h
+@@ -28,6 +28,7 @@
+ #include "api/audio/audio_processing_statistics.h"
+ #include "api/function_view.h"
+ #include "api/task_queue/task_queue_base.h"
++#include "common_audio/channel_buffer.h"
+ #include "modules/audio_processing/aec3/echo_canceller3.h"
+ #include "modules/audio_processing/agc/agc_manager_direct.h"
+ #include "modules/audio_processing/agc/gain_control.h"
+@@ -312,6 +313,12 @@ class AudioProcessingImpl : public AudioProcessing {
+                                  const StreamConfig& output_config)
+       RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_render_);
+   int ProcessRenderStreamLocked() RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_render_);
++  // Converts interleaved render audio between two different stream formats.
++  void ConvertRenderStreamFormat(const int16_t* const src,
++                                 const StreamConfig& input_config,
++                                 const StreamConfig& output_config,
++                                 int16_t* const dest)
++      RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_render_);
+ 
+   // Collects configuration settings from public and private
+   // submodules to be saved as an audioproc::Config message on the
+@@ -475,6 +482,9 @@ class AudioProcessingImpl : public AudioProcessing {
+     ApmRenderState();
+     ~ApmRenderState();
+     std::unique_ptr<AudioConverter> render_converter;
++    // Input and output of `render_converter` for the int16 interface.
++    std::unique_ptr<ChannelBuffer<float>> converter_input;
++    std::unique_ptr<ChannelBuffer<float>> converter_output;
+     std::unique_ptr<AudioBuffer> render_audio;
+   } render_ RTC_GUARDED_BY(mutex_render_);
+ 
+-- 
+2.56.1
+
