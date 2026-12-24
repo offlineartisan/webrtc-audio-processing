@@ -68,6 +68,16 @@ class CascadedBiQuadFilter {
   void Reset();
 
  private:
+  // Smallest number of samples for which ApplyBiQuadsSse2() is used.
+  static constexpr size_t kMinSizeSse2 = 16;
+
+  // Applies all biquads. `x` and `y` may be the same array.
+  void ApplyBiQuads(rtc::ArrayView<const float> x, rtc::ArrayView<float> y);
+  // Applies `kNumBiQuads` consecutive biquads in parallel.
+  template <size_t kNumBiQuads>
+  void ApplyBiQuadsSse2(rtc::ArrayView<const float> x,
+                        rtc::ArrayView<float> y,
+                        BiQuad* biquads);
   void ApplyBiQuad(rtc::ArrayView<const float> x,
                    rtc::ArrayView<float> y,
                    CascadedBiQuadFilter::BiQuad* biquad);

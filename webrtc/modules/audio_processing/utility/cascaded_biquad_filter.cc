@@ -9,7 +9,14 @@
  */
 #include "modules/audio_processing/utility/cascaded_biquad_filter.h"
 
+// Defines WEBRTC_ARCH_X86_FAMILY, used below.
+#include "rtc_base/system/arch.h"
+
+#if defined(WEBRTC_ARCH_X86_FAMILY) && !defined(WAP_DISABLE_INLINE_SSE)
+#include <emmintrin.h>
+#endif
 #include <algorithm>
+#include <array>
 
 #include "rtc_base/checks.h"
 
@@ -74,18 +81,15 @@ CascadedBiQuadFilter::~CascadedBiQuadFilter() = default;
 void CascadedBiQuadFilter::Process(rtc::ArrayView<const float> x,
                                    rtc::ArrayView<float> y) {
   if (biquads_.size() > 0) {
-    ApplyBiQuad(x, y, &biquads_[0]);
-    for (size_t k = 1; k < biquads_.size(); ++k) {
-      ApplyBiQuad(y, y, &biquads_[k]);
-    }
+    ApplyBiQuads(x, y);
   } else {
     std::copy(x.begin(), x.end(), y.begin());
   }
 }
 
 void CascadedBiQuadFilter::Process(rtc::ArrayView<float> y) {
-  for (auto& biquad : biquads_) {
-    ApplyBiQuad(y, y, &biquad);
+  if (biquads_.size() > 0) {
+    ApplyBiQuads(y, y);
   }
 }
 
@@ -94,6 +98,126 @@ void CascadedBiQuadFilter::Reset() {
     biquad.Reset();
   }
 }
+
+void CascadedBiQuadFilter::ApplyBiQuads(rtc::ArrayView<const float> x,
+                                        rtc::ArrayView<float> y) {
+  RTC_DCHECK_EQ(x.size(), y.size());
+  size_t k = 0;
+#if defined(WEBRTC_ARCH_X86_FAMILY) && !defined(WAP_DISABLE_INLINE_SSE)
+  while (biquads_.size() - k >= 2 && x.size() >= kMinSizeSse2) {
+    const rtc::ArrayView<const float> input = k == 0 ? x : y;
+    switch (biquads_.size() - k) {
+      case 2:
+        ApplyBiQuadsSse2<2>(input, y, &biquads_[k]);
+        k += 2;
+        break;
+      case 3:
+        ApplyBiQuadsSse2<3>(input, y, &biquads_[k]);
+        k += 3;
+        break;
+      default:
+        ApplyBiQuadsSse2<4>(input, y, &biquads_[k]);
+        k += 4;
+    }
+  }
+#endif
+  for (; k < biquads_.size(); ++k) {
+    ApplyBiQuad(k == 0 ? x : y, y, &biquads_[k]);
+  }
+}
+
+#if defined(WEBRTC_ARCH_X86_FAMILY) && !defined(WAP_DISABLE_INLINE_SSE)
+template <size_t kNumBiQuads>
+void CascadedBiQuadFilter::ApplyBiQuadsSse2(rtc::ArrayView<const float> x,
+                                            rtc::ArrayView<float> y,
+                                            BiQuad* biquads) {
+  static_assert(kNumBiQuads >= 2 && kNumBiQuads <= 4);
+  // Vector lane j runs biquad j, `kLag` samples behind biquad j - 1. Each lane
+  // then only depends on vectors that were computed at least two iterations
+  // earlier for its input, and the biquads run in parallel. Every biquad does
+  // the same operations in the same order as in ApplyBiQuad().
+  constexpr size_t kLag = 2;
+  constexpr size_t kTotalLag = kLag * (kNumBiQuads - 1);
+  static_assert(kTotalLag < kMinSizeSse2);
+  RTC_DCHECK_GE(x.size(), kMinSizeSse2);
+
+  // Let each biquad get ahead of the next one.
+  std::array<float, kTotalLag> edge;
+  std::copy_n(x.begin(), kTotalLag, edge.begin());
+  for (size_t j = 0; j + 1 < kNumBiQuads; ++j) {
+    const rtc::ArrayView<float> v(edge.data(), kTotalLag - kLag * j);
+    ApplyBiQuad(v, v, &biquads[j]);
+  }
+
+  // Collect the coefficients and the states of all biquads in vectors.
+  alignas(16) float b[3][4] = {};
+  alignas(16) float a[2][4] = {};
+  alignas(16) float state_x[2][4] = {};
+  alignas(16) float state_y[2][4] = {};
+  for (size_t j = 0; j < kNumBiQuads; ++j) {
+    for (size_t i = 0; i < 3; ++i) {
+      b[i][j] = biquads[j].coefficients.b[i];
+    }
+    for (size_t i = 0; i < 2; ++i) {
+      a[i][j] = biquads[j].coefficients.a[i];
+      state_x[i][j] = biquads[j].x[i];
+      state_y[i][j] = biquads[j].y[i];
+    }
+  }
+  const __m128 b_0 = _mm_load_ps(b[0]);
+  const __m128 b_1 = _mm_load_ps(b[1]);
+  const __m128 b_2 = _mm_load_ps(b[2]);
+  const __m128 a_0 = _mm_load_ps(a[0]);
+  const __m128 a_1 = _mm_load_ps(a[1]);
+  __m128 m_x_0 = _mm_load_ps(state_x[0]);
+  __m128 m_x_1 = _mm_load_ps(state_x[1]);
+  __m128 m_y_0 = _mm_load_ps(state_y[0]);
+  __m128 m_y_1 = _mm_load_ps(state_y[1]);
+
+  for (size_t k = kTotalLag; k < x.size(); ++k) {
+    // The input of biquad 0 is x[k]. The input of the other biquads is the
+    // output of the preceding biquad from `kLag` iterations earlier.
+    const __m128 in =
+        _mm_move_ss(_mm_shuffle_ps(m_y_1, m_y_1, _MM_SHUFFLE(2, 1, 0, 0)),
+                    _mm_load_ss(&x[k]));
+    __m128 out = _mm_add_ps(_mm_mul_ps(b_0, in), _mm_mul_ps(b_1, m_x_0));
+    out = _mm_add_ps(out, _mm_mul_ps(b_2, m_x_1));
+    out = _mm_sub_ps(out, _mm_mul_ps(a_0, m_y_0));
+    out = _mm_sub_ps(out, _mm_mul_ps(a_1, m_y_1));
+    m_x_1 = m_x_0;
+    m_x_0 = in;
+    m_y_1 = m_y_0;
+    m_y_0 = out;
+    constexpr int kLast = kNumBiQuads - 1;
+    _mm_store_ss(
+        &y[k - kTotalLag],
+        _mm_shuffle_ps(out, out, _MM_SHUFFLE(kLast, kLast, kLast, kLast)));
+  }
+
+  _mm_store_ps(state_x[0], m_x_0);
+  _mm_store_ps(state_x[1], m_x_1);
+  _mm_store_ps(state_y[0], m_y_0);
+  _mm_store_ps(state_y[1], m_y_1);
+  for (size_t j = 0; j < kNumBiQuads; ++j) {
+    for (size_t i = 0; i < 2; ++i) {
+      biquads[j].x[i] = state_x[i][j];
+      biquads[j].y[i] = state_y[i][j];
+    }
+  }
+
+  // Let each biquad process the samples where it is behind the first one. The
+  // last outputs of the preceding biquad are its first inputs.
+  for (size_t j = 1; j < kNumBiQuads; ++j) {
+    std::copy_backward(edge.begin(), edge.begin() + kLag * (j - 1),
+                       edge.begin() + kLag * j);
+    edge[0] = state_y[1][j - 1];
+    edge[1] = state_y[0][j - 1];
+    const rtc::ArrayView<float> v(edge.data(), kLag * j);
+    ApplyBiQuad(v, v, &biquads[j]);
+  }
+  std::copy(edge.begin(), edge.end(), y.end() - kTotalLag);
+}
+#endif
 
 void CascadedBiQuadFilter::ApplyBiQuad(rtc::ArrayView<const float> x,
                                        rtc::ArrayView<float> y,
