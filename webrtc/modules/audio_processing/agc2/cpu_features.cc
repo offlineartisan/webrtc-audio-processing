@@ -42,7 +42,8 @@ std::string AvailableCpuFeatures::ToString() const {
 AvailableCpuFeatures GetAvailableCpuFeatures() {
 #if defined(WEBRTC_ARCH_X86_FAMILY)
   return {/*sse2=*/GetCPUInfo(kSSE2) != 0,
-          /*avx2=*/GetCPUInfo(kAVX2) != 0,
+          // The AVX2 code is compiled with FMA3 enabled.
+          /*avx2=*/GetCPUInfo(kAVX2) != 0 && GetCPUInfo(kFMA3) != 0,
           /*neon=*/false};
 #elif defined(WEBRTC_HAS_NEON)
   return {/*sse2=*/false,

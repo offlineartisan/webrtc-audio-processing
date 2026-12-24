@@ -36,7 +36,8 @@ FIRFilter* CreateFirFilter(const float* coefficients,
 // If we know the minimum architecture at compile time, avoid CPU detection.
 #if defined(WEBRTC_ARCH_X86_FAMILY)
   // x86 CPU detection required.
-  if (GetCPUInfo(kAVX2)) {
+  // The AVX2 code is compiled with FMA3 enabled.
+  if (GetCPUInfo(kAVX2) && GetCPUInfo(kFMA3)) {
     filter =
         new FIRFilterAVX2(coefficients, coefficients_length, max_input_length);
   } else if (GetCPUInfo(kSSE2)) {
