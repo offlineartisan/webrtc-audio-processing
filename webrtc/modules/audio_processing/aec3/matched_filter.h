@@ -90,6 +90,13 @@ void MatchedFilterCore(size_t x_start_index,
 // Find largest peak of squared values in array.
 size_t MaxSquarePeakIndex(rtc::ArrayView<const float> h);
 
+#if defined(WEBRTC_ARCH_X86_FAMILY)
+
+// Find largest peak of squared values in array. Optimized for AVX2.
+size_t MaxSquarePeakIndex_AVX2(rtc::ArrayView<const float> h);
+
+#endif
+
 }  // namespace aec3
 
 // Produces recursively updated cross-correlation estimates for several signal
