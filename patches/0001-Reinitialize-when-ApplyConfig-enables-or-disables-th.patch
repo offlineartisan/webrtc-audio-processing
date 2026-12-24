@@ -1,0 +1,51 @@
+From d9ba440a0823d3ace7e47d12b40bfdcc43da42b3 Mon Sep 17 00:00:00 2001
+From: offlineartisan <nick@offlineartisan.com>
+Date: Wed, 23 Dec 2026 19:22:03 -0800
+Subject: [PATCH] Reinitialize when ApplyConfig() enables or disables the AEC
+
+The render audio must have the capture processing format while the echo
+canceller is enabled. ApplyConfig() creates the echo canceller immediately,
+but the render format was only updated by the next ProcessStream() call.
+
+If ProcessReverseStream() was called first, the echo canceller got a buffer
+in the old format. For example, with an 8 kHz reverse stream it read 160
+samples from a band of 80 samples, which is outside of the buffer.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ webrtc/modules/audio_processing/audio_processing_impl.cc | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/webrtc/modules/audio_processing/audio_processing_impl.cc b/webrtc/modules/audio_processing/audio_processing_impl.cc
+index 1dfe26d..05822d8 100644
+--- a/webrtc/modules/audio_processing/audio_processing_impl.cc
++++ b/webrtc/modules/audio_processing/audio_processing_impl.cc
+@@ -707,9 +707,13 @@ void AudioProcessingImpl::ApplyConfig(const AudioProcessing::Config& config) {
+ 
+   config_ = config;
+ 
++  const bool echo_controller_was_enabled =
++      capture_nonlocked_.echo_controller_enabled;
+   if (aec_config_changed) {
+     InitializeEchoController();
+   }
++  const bool echo_controller_enabled_changed =
++      capture_nonlocked_.echo_controller_enabled != echo_controller_was_enabled;
+ 
+   if (ns_config_changed) {
+     InitializeNoiseSuppressor();
+@@ -738,7 +742,10 @@ void AudioProcessingImpl::ApplyConfig(const AudioProcessing::Config& config) {
+ 
+   // Reinitialization must happen after all submodule configuration to avoid
+   // additional reinitializations on the next capture / render processing call.
+-  if (pipeline_config_changed) {
++  // The render processing format depends on whether the echo controller is
++  // enabled. It must be updated before the next render call, since that call
++  // passes the render buffer to the echo controller.
++  if (pipeline_config_changed || echo_controller_enabled_changed) {
+     InitializeLocked(formats_.api_format);
+   }
+ }
+-- 
+2.56.1
+
