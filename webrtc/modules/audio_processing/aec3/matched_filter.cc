@@ -728,7 +728,16 @@ void MatchedFilter::Update(const DownsampledRenderBuffer& render_buffer,
     // Estimate the lag in the matched filter as the distance to the portion in
     // the filter that contributes the most to the matched filter output. This
     // is detected as the peak of the matched filter.
-    const size_t lag_estimate = aec3::MaxSquarePeakIndex(filters_[n]);
+    size_t lag_estimate;
+    switch (optimization_) {
+#if defined(WEBRTC_ARCH_X86_FAMILY)
+      case Aec3Optimization::kAvx2:
+        lag_estimate = aec3::MaxSquarePeakIndex_AVX2(filters_[n]);
+        break;
+#endif
+      default:
+        lag_estimate = aec3::MaxSquarePeakIndex(filters_[n]);
+    }
     const bool reliable =
         lag_estimate > 2 && lag_estimate < (filters_[n].size() - 10) &&
         error_sum < matching_filter_threshold_ * error_sum_anchor;

@@ -38,6 +38,111 @@ inline __m128 hsum_ab(__m256 a, __m256 b) {
   return s;
 }
 
+namespace {
+
+// Applies the filter `h` to `x`, and computes the energy of `x`. Both have
+// `size` values, where `size` is a multiple of 16. If `kUpdateFilter` is true,
+// the pending NLMS update h = h + alpha * x_prev of the previous sample is
+// first applied to `h`. The previous sample uses `x` shifted by one, so that
+// x_prev[k] = x[k + 1], and both steps are done in one pass over `h`.
+template <bool kUpdateFilter>
+inline void ApplyFilter(const float* x,
+                        int size,
+                        float alpha,
+                        float* h,
+                        float* x2_sum,
+                        float* s) {
+  const __m256 alpha_256 = _mm256_set1_ps(alpha);
+  __m256 s_256 = _mm256_setzero_ps();
+  __m256 s_256_8 = _mm256_setzero_ps();
+  __m256 x2_sum_256 = _mm256_setzero_ps();
+  __m256 x2_sum_256_8 = _mm256_setzero_ps();
+  for (int k = 0; k < size; k += 16) {
+    const __m256 x_k = _mm256_loadu_ps(x + k);
+    const __m256 x_k_8 = _mm256_loadu_ps(x + k + 8);
+    __m256 h_k = _mm256_loadu_ps(h + k);
+    __m256 h_k_8 = _mm256_loadu_ps(h + k + 8);
+    if constexpr (kUpdateFilter) {
+      // Compute h = h + alpha * x_prev.
+      h_k = _mm256_fmadd_ps(_mm256_loadu_ps(x + k + 1), alpha_256, h_k);
+      h_k_8 = _mm256_fmadd_ps(_mm256_loadu_ps(x + k + 9), alpha_256, h_k_8);
+      _mm256_storeu_ps(h + k, h_k);
+      _mm256_storeu_ps(h + k + 8, h_k_8);
+    }
+    // Compute and accumulate x * x and h * x.
+    x2_sum_256 = _mm256_fmadd_ps(x_k, x_k, x2_sum_256);
+    x2_sum_256_8 = _mm256_fmadd_ps(x_k_8, x_k_8, x2_sum_256_8);
+    s_256 = _mm256_fmadd_ps(h_k, x_k, s_256);
+    s_256_8 = _mm256_fmadd_ps(h_k_8, x_k_8, s_256_8);
+  }
+  // Sum components together.
+  x2_sum_256 = _mm256_add_ps(x2_sum_256, x2_sum_256_8);
+  s_256 = _mm256_add_ps(s_256, s_256_8);
+  const __m128 sum = hsum_ab(x2_sum_256, s_256);
+  *x2_sum += LOOKUP_M128(sum, 0);
+  *s += LOOKUP_M128(sum, 1);
+}
+
+// Does the same as ApplyFilter(). In addition, it adds the squared error of the
+// output after every fourth filter coefficient to `accumulated_error`.
+template <bool kUpdateFilter>
+inline void ApplyFilterAccumulatedError(const float* x,
+                                        float y,
+                                        int size,
+                                        float alpha,
+                                        float* h,
+                                        float* accumulated_error,
+                                        float* x2_sum,
+                                        float* s) {
+  const __m256 alpha_256 = _mm256_set1_ps(alpha);
+  __m256 x2_sum_256 = _mm256_setzero_ps();
+  __m256 x2_sum_256_8 = _mm256_setzero_ps();
+  __m128 e_128 = _mm_setzero_ps();
+  float s_acum = 0.f;
+  for (int k = 0; k < size; k += 16, accumulated_error += 4) {
+    const __m256 x_k = _mm256_loadu_ps(x + k);
+    const __m256 x_k_8 = _mm256_loadu_ps(x + k + 8);
+    __m256 h_k = _mm256_loadu_ps(h + k);
+    __m256 h_k_8 = _mm256_loadu_ps(h + k + 8);
+    if constexpr (kUpdateFilter) {
+      // Compute h = h + alpha * x_prev.
+      h_k = _mm256_fmadd_ps(_mm256_loadu_ps(x + k + 1), alpha_256, h_k);
+      h_k_8 = _mm256_fmadd_ps(_mm256_loadu_ps(x + k + 9), alpha_256, h_k_8);
+      _mm256_storeu_ps(h + k, h_k);
+      _mm256_storeu_ps(h + k + 8, h_k_8);
+    }
+    // Compute and accumulate x * x and h * x.
+    x2_sum_256 = _mm256_fmadd_ps(x_k, x_k, x2_sum_256);
+    x2_sum_256_8 = _mm256_fmadd_ps(x_k_8, x_k_8, x2_sum_256_8);
+    const __m256 s_inst_256 = _mm256_mul_ps(h_k, x_k);
+    const __m256 s_inst_256_8 = _mm256_mul_ps(h_k_8, x_k_8);
+    __m256 s_inst_hadd_256 = _mm256_hadd_ps(s_inst_256, s_inst_256_8);
+    s_inst_hadd_256 = _mm256_hadd_ps(s_inst_hadd_256, s_inst_hadd_256);
+    s_acum += LOOKUP_M256(s_inst_hadd_256, 0);
+    LOOKUP_M128(e_128, 0) = s_acum - y;
+    s_acum += LOOKUP_M256(s_inst_hadd_256, 4);
+    LOOKUP_M128(e_128, 1) = s_acum - y;
+    s_acum += LOOKUP_M256(s_inst_hadd_256, 1);
+    LOOKUP_M128(e_128, 2) = s_acum - y;
+    s_acum += LOOKUP_M256(s_inst_hadd_256, 5);
+    LOOKUP_M128(e_128, 3) = s_acum - y;
+
+    __m128 acum_error = _mm_loadu_ps(accumulated_error);
+    acum_error = _mm_fmadd_ps(e_128, e_128, acum_error);
+    _mm_storeu_ps(accumulated_error, acum_error);
+  }
+  // Sum components together.
+  x2_sum_256 = _mm256_add_ps(x2_sum_256, x2_sum_256_8);
+  __m128 x2_sum_128 = _mm_add_ps(_mm256_extractf128_ps(x2_sum_256, 0),
+                                 _mm256_extractf128_ps(x2_sum_256, 1));
+  // Combine the accumulated vector and scalar values.
+  float* v = reinterpret_cast<float*>(&x2_sum_128);
+  *x2_sum += v[0] + v[1] + v[2] + v[3];
+  *s = s_acum;
+}
+
+}  // namespace
+
 void MatchedFilterCore_AccumulatedError_AVX2(
     size_t x_start_index,
     float x2_sum_threshold,
@@ -54,6 +159,10 @@ void MatchedFilterCore_AccumulatedError_AVX2(
   RTC_DCHECK_EQ(0, h_size % 16);
   std::fill(accumulated_error.begin(), accumulated_error.end(), 0.0f);
 
+  // Set when the filter update of the previous sample is not yet applied.
+  bool update_pending = false;
+  float alpha = 0.f;
+
   // Process for all samples in the sub-block.
   for (size_t i = 0; i < y.size(); ++i) {
     // Apply the matched filter as filter * x, and compute x * x.
@@ -67,50 +176,18 @@ void MatchedFilterCore_AccumulatedError_AVX2(
     }
     const float* x_p =
         chunk1 != h_size ? scratch_memory.data() : &x[x_start_index];
-    const float* h_p = &h[0];
-    float* a_p = &accumulated_error[0];
-    __m256 s_inst_hadd_256;
-    __m256 s_inst_256;
-    __m256 s_inst_256_8;
-    __m256 x2_sum_256 = _mm256_set1_ps(0);
-    __m256 x2_sum_256_8 = _mm256_set1_ps(0);
-    __m128 e_128;
     float x2_sum = 0.0f;
     float s_acum = 0;
-    const int limit_by_16 = h_size >> 4;
-    for (int k = limit_by_16; k > 0; --k, h_p += 16, x_p += 16, a_p += 4) {
-      // Load the data into 256 bit vectors.
-      __m256 x_k = _mm256_loadu_ps(x_p);
-      __m256 h_k = _mm256_loadu_ps(h_p);
-      __m256 x_k_8 = _mm256_loadu_ps(x_p + 8);
-      __m256 h_k_8 = _mm256_loadu_ps(h_p + 8);
-      // Compute and accumulate x * x and h * x.
-      x2_sum_256 = _mm256_fmadd_ps(x_k, x_k, x2_sum_256);
-      x2_sum_256_8 = _mm256_fmadd_ps(x_k_8, x_k_8, x2_sum_256_8);
-      s_inst_256 = _mm256_mul_ps(h_k, x_k);
-      s_inst_256_8 = _mm256_mul_ps(h_k_8, x_k_8);
-      s_inst_hadd_256 = _mm256_hadd_ps(s_inst_256, s_inst_256_8);
-      s_inst_hadd_256 = _mm256_hadd_ps(s_inst_hadd_256, s_inst_hadd_256);
-      s_acum += LOOKUP_M256(s_inst_hadd_256, 0);
-      LOOKUP_M128(e_128, 0) = s_acum - y[i];
-      s_acum += LOOKUP_M256(s_inst_hadd_256,4);
-      LOOKUP_M128(e_128, 1) = s_acum - y[i];
-      s_acum += LOOKUP_M256(s_inst_hadd_256,1);
-      LOOKUP_M128(e_128, 2) = s_acum - y[i];
-      s_acum += LOOKUP_M256(s_inst_hadd_256,5);
-      LOOKUP_M128(e_128, 3) = s_acum - y[i];
-
-      __m128 accumulated_error = _mm_load_ps(a_p);
-      accumulated_error = _mm_fmadd_ps(e_128, e_128, accumulated_error);
-      _mm_storeu_ps(a_p, accumulated_error);
+    if (update_pending) {
+      ApplyFilterAccumulatedError</*kUpdateFilter=*/true>(
+          x_p, y[i], h_size, alpha, &h[0], &accumulated_error[0], &x2_sum,
+          &s_acum);
+      update_pending = false;
+    } else {
+      ApplyFilterAccumulatedError</*kUpdateFilter=*/false>(
+          x_p, y[i], h_size, alpha, &h[0], &accumulated_error[0], &x2_sum,
+          &s_acum);
     }
-    // Sum components together.
-    x2_sum_256 = _mm256_add_ps(x2_sum_256, x2_sum_256_8);
-    __m128 x2_sum_128 = _mm_add_ps(_mm256_extractf128_ps(x2_sum_256, 0),
-                                   _mm256_extractf128_ps(x2_sum_256, 1));
-    // Combine the accumulated vector and scalar values.
-    float* v = reinterpret_cast<float*>(&x2_sum_128);
-    x2_sum += v[0] + v[1] + v[2] + v[3];
 
     // Compute the matched filter error.
     float e = y[i] - s_acum;
@@ -120,24 +197,27 @@ void MatchedFilterCore_AccumulatedError_AVX2(
     // Update the matched filter estimate in an NLMS manner.
     if (x2_sum > x2_sum_threshold && !saturation) {
       RTC_DCHECK_LT(0.f, x2_sum);
-      const float alpha = smoothing * e / x2_sum;
-      const __m256 alpha_256 = _mm256_set1_ps(alpha);
+      alpha = smoothing * e / x2_sum;
 
       // filter = filter + smoothing * (y - filter * x) * x / x * x.
-      float* h_p = &h[0];
-      const float* x_p =
-          chunk1 != h_size ? scratch_memory.data() : &x[x_start_index];
-      // Perform 256 bit vector operations.
-      const int limit_by_8 = h_size >> 3;
-      for (int k = limit_by_8; k > 0; --k, h_p += 8, x_p += 8) {
-        // Load the data into 256 bit vectors.
-        __m256 h_k = _mm256_loadu_ps(h_p);
-        __m256 x_k = _mm256_loadu_ps(x_p);
-        // Compute h = h + alpha * x.
-        h_k = _mm256_fmadd_ps(x_k, alpha_256, h_k);
+      if (i + 1 < y.size() && chunk1 == h_size && x_start_index > 0) {
+        // Update the filter together with the filtering of the next sample.
+        update_pending = true;
+      } else {
+        const __m256 alpha_256 = _mm256_set1_ps(alpha);
+        float* h_p = &h[0];
+        // Perform 256 bit vector operations.
+        const int limit_by_8 = h_size >> 3;
+        for (int k = limit_by_8; k > 0; --k, h_p += 8, x_p += 8) {
+          // Load the data into 256 bit vectors.
+          __m256 h_k = _mm256_loadu_ps(h_p);
+          __m256 x_k = _mm256_loadu_ps(x_p);
+          // Compute h = h + alpha * x.
+          h_k = _mm256_fmadd_ps(x_k, alpha_256, h_k);
 
-        // Store the result.
-        _mm256_storeu_ps(h_p, h_k);
+          // Store the result.
+          _mm256_storeu_ps(h_p, h_k);
+        }
       }
       *filters_updated = true;
     }
@@ -166,6 +246,10 @@ void MatchedFilterCore_AVX2(size_t x_start_index,
   const int x_size = static_cast<int>(x.size());
   RTC_DCHECK_EQ(0, h_size % 8);
 
+  // Set when the filter update of the previous sample is not yet applied.
+  bool update_pending = false;
+  float alpha = 0.f;
+
   // Process for all samples in the sub-block.
   for (size_t i = 0; i < y.size(); ++i) {
     // Apply the matched filter as filter * x, and compute x * x.
@@ -174,11 +258,6 @@ void MatchedFilterCore_AVX2(size_t x_start_index,
     const float* x_p = &x[x_start_index];
     const float* h_p = &h[0];
 
-    // Initialize values for the accumulation.
-    __m256 s_256 = _mm256_set1_ps(0);
-    __m256 s_256_8 = _mm256_set1_ps(0);
-    __m256 x2_sum_256 = _mm256_set1_ps(0);
-    __m256 x2_sum_256_8 = _mm256_set1_ps(0);
     float x2_sum = 0.f;
     float s = 0;
 
@@ -187,40 +266,58 @@ void MatchedFilterCore_AVX2(size_t x_start_index,
     const int chunk1 =
         std::min(h_size, static_cast<int>(x_size - x_start_index));
 
-    // Perform the loop in two chunks.
     const int chunk2 = h_size - chunk1;
-    for (int limit : {chunk1, chunk2}) {
-      // Perform 256 bit vector operations.
-      const int limit_by_16 = limit >> 4;
-      for (int k = limit_by_16; k > 0; --k, h_p += 16, x_p += 16) {
-        // Load the data into 256 bit vectors.
-        __m256 x_k = _mm256_loadu_ps(x_p);
-        __m256 h_k = _mm256_loadu_ps(h_p);
-        __m256 x_k_8 = _mm256_loadu_ps(x_p + 8);
-        __m256 h_k_8 = _mm256_loadu_ps(h_p + 8);
-        // Compute and accumulate x * x and h * x.
-        x2_sum_256 = _mm256_fmadd_ps(x_k, x_k, x2_sum_256);
-        x2_sum_256_8 = _mm256_fmadd_ps(x_k_8, x_k_8, x2_sum_256_8);
-        s_256 = _mm256_fmadd_ps(h_k, x_k, s_256);
-        s_256_8 = _mm256_fmadd_ps(h_k_8, x_k_8, s_256_8);
+
+    // The two steps can only be combined if `x` does not wrap around.
+    const bool single_chunk = chunk2 == 0 && h_size % 16 == 0;
+    if (update_pending) {
+      ApplyFilter</*kUpdateFilter=*/true>(x_p, h_size, alpha, &h[0], &x2_sum,
+                                          &s);
+      update_pending = false;
+    } else if (single_chunk) {
+      ApplyFilter</*kUpdateFilter=*/false>(x_p, h_size, alpha, &h[0], &x2_sum,
+                                           &s);
+    } else {
+      // Initialize the vectors for the accumulation.
+      __m256 s_256 = _mm256_set1_ps(0);
+      __m256 s_256_8 = _mm256_set1_ps(0);
+      __m256 x2_sum_256 = _mm256_set1_ps(0);
+      __m256 x2_sum_256_8 = _mm256_set1_ps(0);
+
+      // Perform the loop in two chunks.
+      for (int limit : {chunk1, chunk2}) {
+        // Perform 256 bit vector operations.
+        const int limit_by_16 = limit >> 4;
+        for (int k = limit_by_16; k > 0; --k, h_p += 16, x_p += 16) {
+          // Load the data into 256 bit vectors.
+          __m256 x_k = _mm256_loadu_ps(x_p);
+          __m256 h_k = _mm256_loadu_ps(h_p);
+          __m256 x_k_8 = _mm256_loadu_ps(x_p + 8);
+          __m256 h_k_8 = _mm256_loadu_ps(h_p + 8);
+          // Compute and accumulate x * x and h * x.
+          x2_sum_256 = _mm256_fmadd_ps(x_k, x_k, x2_sum_256);
+          x2_sum_256_8 = _mm256_fmadd_ps(x_k_8, x_k_8, x2_sum_256_8);
+          s_256 = _mm256_fmadd_ps(h_k, x_k, s_256);
+          s_256_8 = _mm256_fmadd_ps(h_k_8, x_k_8, s_256_8);
+        }
+
+        // Perform non-vector operations for any remaining items.
+        for (int k = limit - limit_by_16 * 16; k > 0; --k, ++h_p, ++x_p) {
+          const float x_k = *x_p;
+          x2_sum += x_k * x_k;
+          s += *h_p * x_k;
+        }
+
+        x_p = &x[0];
       }
 
-      // Perform non-vector operations for any remaining items.
-      for (int k = limit - limit_by_16 * 16; k > 0; --k, ++h_p, ++x_p) {
-        const float x_k = *x_p;
-        x2_sum += x_k * x_k;
-        s += *h_p * x_k;
-      }
-
-      x_p = &x[0];
+      // Sum components together.
+      x2_sum_256 = _mm256_add_ps(x2_sum_256, x2_sum_256_8);
+      s_256 = _mm256_add_ps(s_256, s_256_8);
+      __m128 sum = hsum_ab(x2_sum_256, s_256);
+      x2_sum += LOOKUP_M128(sum, 0);
+      s += LOOKUP_M128(sum, 1);
     }
-
-    // Sum components together.
-    x2_sum_256 = _mm256_add_ps(x2_sum_256, x2_sum_256_8);
-    s_256 = _mm256_add_ps(s_256, s_256_8);
-    __m128 sum = hsum_ab(x2_sum_256, s_256);
-    x2_sum += LOOKUP_M128(sum, 0);
-    s += LOOKUP_M128(sum, 1);
 
     // Compute the matched filter error.
     float e = y[i] - s;
@@ -230,34 +327,39 @@ void MatchedFilterCore_AVX2(size_t x_start_index,
     // Update the matched filter estimate in an NLMS manner.
     if (x2_sum > x2_sum_threshold && !saturation) {
       RTC_DCHECK_LT(0.f, x2_sum);
-      const float alpha = smoothing * e / x2_sum;
-      const __m256 alpha_256 = _mm256_set1_ps(alpha);
+      alpha = smoothing * e / x2_sum;
 
       // filter = filter + smoothing * (y - filter * x) * x / x * x.
-      float* h_p = &h[0];
-      x_p = &x[x_start_index];
+      if (i + 1 < y.size() && single_chunk && x_start_index > 0) {
+        // Update the filter together with the filtering of the next sample.
+        update_pending = true;
+      } else {
+        const __m256 alpha_256 = _mm256_set1_ps(alpha);
+        float* h_p = &h[0];
+        x_p = &x[x_start_index];
 
-      // Perform the loop in two chunks.
-      for (int limit : {chunk1, chunk2}) {
-        // Perform 256 bit vector operations.
-        const int limit_by_8 = limit >> 3;
-        for (int k = limit_by_8; k > 0; --k, h_p += 8, x_p += 8) {
-          // Load the data into 256 bit vectors.
-          __m256 h_k = _mm256_loadu_ps(h_p);
-          __m256 x_k = _mm256_loadu_ps(x_p);
-          // Compute h = h + alpha * x.
-          h_k = _mm256_fmadd_ps(x_k, alpha_256, h_k);
+        // Perform the loop in two chunks.
+        for (int limit : {chunk1, chunk2}) {
+          // Perform 256 bit vector operations.
+          const int limit_by_8 = limit >> 3;
+          for (int k = limit_by_8; k > 0; --k, h_p += 8, x_p += 8) {
+            // Load the data into 256 bit vectors.
+            __m256 h_k = _mm256_loadu_ps(h_p);
+            __m256 x_k = _mm256_loadu_ps(x_p);
+            // Compute h = h + alpha * x.
+            h_k = _mm256_fmadd_ps(x_k, alpha_256, h_k);
 
-          // Store the result.
-          _mm256_storeu_ps(h_p, h_k);
+            // Store the result.
+            _mm256_storeu_ps(h_p, h_k);
+          }
+
+          // Perform non-vector operations for any remaining items.
+          for (int k = limit - limit_by_8 * 8; k > 0; --k, ++h_p, ++x_p) {
+            *h_p += alpha * *x_p;
+          }
+
+          x_p = &x[0];
         }
-
-        // Perform non-vector operations for any remaining items.
-        for (int k = limit - limit_by_8 * 8; k > 0; --k, ++h_p, ++x_p) {
-          *h_p += alpha * *x_p;
-        }
-
-        x_p = &x[0];
       }
 
       *filters_updated = true;
@@ -265,6 +367,67 @@ void MatchedFilterCore_AVX2(size_t x_start_index,
 
     x_start_index = x_start_index > 0 ? x_start_index - 1 : x_size - 1;
   }
+}
+
+size_t MaxSquarePeakIndex_AVX2(rtc::ArrayView<const float> h) {
+  if (h.size() == 0 || h.size() % 16 != 0) {
+    return MaxSquarePeakIndex(h);
+  }
+  const float* const h_p = h.data();
+
+  // Compute the max of the even and the odd elements. MaxSquarePeakIndex()
+  // tracks these separately. The vector lanes hold alternating even and odd
+  // elements. _mm256_max_ps() returns its second operand if any operand is NaN,
+  // so that a NaN is only kept if it is among the first two elements.
+  const __m256 first = _mm256_setr_ps(h_p[0], h_p[1], h_p[0], h_p[1], h_p[0],
+                                      h_p[1], h_p[0], h_p[1]);
+  __m256 max_256 = _mm256_mul_ps(first, first);
+  __m256 max_256_8 = max_256;
+  for (size_t k = 0; k < h.size(); k += 16) {
+    const __m256 h_k = _mm256_loadu_ps(h_p + k);
+    const __m256 h_k_8 = _mm256_loadu_ps(h_p + k + 8);
+    max_256 = _mm256_max_ps(_mm256_mul_ps(h_k, h_k), max_256);
+    max_256_8 = _mm256_max_ps(_mm256_mul_ps(h_k_8, h_k_8), max_256_8);
+  }
+  max_256 = _mm256_max_ps(max_256_8, max_256);
+  __m128 max_128 = _mm_max_ps(_mm256_extractf128_ps(max_256, 1),
+                              _mm256_extractf128_ps(max_256, 0));
+  max_128 = _mm_max_ps(_mm_movehl_ps(max_128, max_128), max_128);
+  const float max_element1 = LOOKUP_M128(max_128, 0);
+  const float max_element2 = LOOKUP_M128(max_128, 1);
+
+  // An odd element is only chosen if it is larger than all even elements.
+  const size_t parity = max_element2 > max_element1 ? 1 : 0;
+  const float max_element = parity ? max_element2 : max_element1;
+  // Only true if the second element is NaN. MaxSquarePeakIndex() then ignores
+  // all odd elements except the last one.
+  if (h_p[h.size() - 1] * h_p[h.size() - 1] > max_element) {
+    return h.size() - 1;
+  }
+  const __m256 max_element_256 = _mm256_set1_ps(max_element);
+
+  // Find the first element of the chosen parity that is equal to the max.
+  const int parity_mask = parity ? 0xAAAA : 0x5555;
+  for (size_t k = 0; k < h.size(); k += 16) {
+    const __m256 h_k = _mm256_loadu_ps(h_p + k);
+    const __m256 h_k_8 = _mm256_loadu_ps(h_p + k + 8);
+    const __m256 equal =
+        _mm256_cmp_ps(_mm256_mul_ps(h_k, h_k), max_element_256, _CMP_EQ_OQ);
+    const __m256 equal_8 =
+        _mm256_cmp_ps(_mm256_mul_ps(h_k_8, h_k_8), max_element_256, _CMP_EQ_OQ);
+    const int mask =
+        (_mm256_movemask_ps(equal) | (_mm256_movemask_ps(equal_8) << 8)) &
+        parity_mask;
+    if (mask != 0) {
+      size_t index = k + parity;
+      while (((mask >> (index - k)) & 1) == 0) {
+        index += 2;
+      }
+      return index;
+    }
+  }
+  // The max is NaN, which only happens if the first element is NaN.
+  return 0;
 }
 
 }  // namespace aec3
