@@ -1,0 +1,51 @@
+From 064e7cec6e85acf13a30b379650987d7aa9850f1 Mon Sep 17 00:00:00 2001
+From: offlineartisan <nick@offlineartisan.com>
+Date: Wed, 23 Dec 2026 19:35:54 -0800
+Subject: [PATCH] Pass export_linear_aec_output on to AEC3
+
+EchoCanceller::export_linear_aec_output makes the audio processing module
+request the linear output from AEC3. AEC3 only supports that if the
+option with the same name is set in its own config, which nothing did. The
+first ProcessStream() call then dereferenced a null pointer.
+
+Set the option in the AEC3 configs. Also create the echo canceller again when
+only this option changes.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ .../audio_processing/audio_processing_impl.cc        | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/webrtc/modules/audio_processing/audio_processing_impl.cc b/webrtc/modules/audio_processing/audio_processing_impl.cc
+index 1dfe26d..a2093cb 100644
+--- a/webrtc/modules/audio_processing/audio_processing_impl.cc
++++ b/webrtc/modules/audio_processing/audio_processing_impl.cc
+@@ -685,7 +685,9 @@ void AudioProcessingImpl::ApplyConfig(const AudioProcessing::Config& config) {
+ 
+   const bool aec_config_changed =
+       config_.echo_canceller.enabled != config.echo_canceller.enabled ||
+-      config_.echo_canceller.mobile_mode != config.echo_canceller.mobile_mode;
++      config_.echo_canceller.mobile_mode != config.echo_canceller.mobile_mode ||
++      config_.echo_canceller.export_linear_aec_output !=
++          config.echo_canceller.export_linear_aec_output;
+ 
+   const bool agc1_config_changed =
+       config_.gain_controller1 != config.gain_controller1;
+@@ -1903,6 +1905,14 @@ void AudioProcessingImpl::InitializeEchoController() {
+       if (use_setup_specific_default_aec3_config_) {
+         multichannel_config = EchoCanceller3::CreateDefaultMultichannelConfig();
+       }
++      // AEC3 only produces the linear output if its own config requests it. The
++      // value must be the same in both configs.
++      config.filter.export_linear_aec_output =
++          config_.echo_canceller.export_linear_aec_output;
++      if (multichannel_config) {
++        multichannel_config->filter.export_linear_aec_output =
++            config_.echo_canceller.export_linear_aec_output;
++      }
+       submodules_.echo_controller = std::make_unique<EchoCanceller3>(
+           config, multichannel_config, proc_sample_rate_hz(),
+           num_reverse_channels(), num_proc_channels());
+-- 
+2.56.1
+

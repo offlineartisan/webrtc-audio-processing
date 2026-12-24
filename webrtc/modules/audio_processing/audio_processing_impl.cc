@@ -685,7 +685,9 @@ void AudioProcessingImpl::ApplyConfig(const AudioProcessing::Config& config) {
 
   const bool aec_config_changed =
       config_.echo_canceller.enabled != config.echo_canceller.enabled ||
-      config_.echo_canceller.mobile_mode != config.echo_canceller.mobile_mode;
+      config_.echo_canceller.mobile_mode != config.echo_canceller.mobile_mode ||
+      config_.echo_canceller.export_linear_aec_output !=
+          config.echo_canceller.export_linear_aec_output;
 
   const bool agc1_config_changed =
       config_.gain_controller1 != config.gain_controller1;
@@ -1902,6 +1904,14 @@ void AudioProcessingImpl::InitializeEchoController() {
       std::optional<EchoCanceller3Config> multichannel_config;
       if (use_setup_specific_default_aec3_config_) {
         multichannel_config = EchoCanceller3::CreateDefaultMultichannelConfig();
+      }
+      // AEC3 only produces the linear output if its own config requests it. The
+      // value must be the same in both configs.
+      config.filter.export_linear_aec_output =
+          config_.echo_canceller.export_linear_aec_output;
+      if (multichannel_config) {
+        multichannel_config->filter.export_linear_aec_output =
+            config_.echo_canceller.export_linear_aec_output;
       }
       submodules_.echo_controller = std::make_unique<EchoCanceller3>(
           config, multichannel_config, proc_sample_rate_hz(),
