@@ -30,9 +30,21 @@ void ComputeAutoCorrelation(
     rtc::ArrayView<float, kNumLpcCoefficients> auto_corr) {
   constexpr int max_lag = auto_corr.size();
   RTC_DCHECK_LT(max_lag, x.size());
+  // Each sum has to be computed in order, but the sums for different lags are
+  // independent. Update all of them in one pass over `x`.
+  const int common_size = static_cast<int>(x.size()) - (max_lag - 1);
+  const float* const x_p = x.data();
+  std::array<float, max_lag> sum{};
+  for (int i = 0; i < common_size; ++i) {
+    for (int lag = 0; lag < max_lag; ++lag) {
+      sum[lag] += x_p[i] * x_p[i + lag];
+    }
+  }
+  // Add the last products, which only exist for the smaller lags.
   for (int lag = 0; lag < max_lag; ++lag) {
     auto_corr[lag] =
-        std::inner_product(x.begin(), x.end() - lag, x.begin() + lag, 0.f);
+        std::inner_product(x.begin() + common_size, x.end() - lag,
+                           x.begin() + common_size + lag, sum[lag]);
   }
 }
 

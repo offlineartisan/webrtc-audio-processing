@@ -107,17 +107,20 @@ void SpectralCorrelator::ComputeCrossCorrelation(
   RTC_DCHECK_EQ(y[1], 0.f) << "The Nyquist coefficient must be zeroed.";
   constexpr auto kOpusScaleNumBins24kHz20ms = GetOpusScaleNumBins24kHz20ms();
   int k = 0;  // Next Fourier coefficient index.
-  cross_corr[0] = 0.f;
+  float current_band = 0.f;
   for (int i = 0; i < kOpusBands24kHz - 1; ++i) {
-    cross_corr[i + 1] = 0.f;
+    float next_band = 0.f;
     for (int j = 0; j < kOpusScaleNumBins24kHz20ms[i]; ++j) {  // Band size.
       const float v = x[2 * k] * y[2 * k] + x[2 * k + 1] * y[2 * k + 1];
       const float tmp = weights_[k] * v;
-      cross_corr[i] += v - tmp;
-      cross_corr[i + 1] += tmp;
+      current_band += v - tmp;
+      next_band += tmp;
       k++;
     }
+    cross_corr[i] = current_band;
+    current_band = next_band;
   }
+  cross_corr[kOpusBands24kHz - 1] = current_band;
   cross_corr[0] *= 2.f;  // The first band only gets half contribution.
   RTC_DCHECK_EQ(k, kFrameSize20ms24kHz / 2);  // Nyquist coefficient never used.
 }
