@@ -1,0 +1,64 @@
+From 2a1bf33aec38065eecfa134fdcd14c59c8423ba0 Mon Sep 17 00:00:00 2001
+From: offlineartisan <nick@offlineartisan.com>
+Date: Wed, 23 Dec 2026 19:32:15 -0800
+Subject: [PATCH] Only use the AVX2 code if the CPU supports FMA3
+
+The AVX2 files are compiled with -mavx2 -mfma and use FMA3 intrinsics, but
+AEC3, AGC2 and the FIR filter factory only checked for AVX2. On a CPU or a
+virtual machine with AVX2 and without FMA3, this ends with an illegal
+instruction.
+
+SincResampler already checks for both.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ webrtc/common_audio/fir_filter_factory.cc            | 3 ++-
+ webrtc/modules/audio_processing/aec3/aec3_common.cc  | 3 ++-
+ webrtc/modules/audio_processing/agc2/cpu_features.cc | 3 ++-
+ 3 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/webrtc/common_audio/fir_filter_factory.cc b/webrtc/common_audio/fir_filter_factory.cc
+index 2ecef65..fa2566e 100644
+--- a/webrtc/common_audio/fir_filter_factory.cc
++++ b/webrtc/common_audio/fir_filter_factory.cc
+@@ -36,7 +36,8 @@ FIRFilter* CreateFirFilter(const float* coefficients,
+ // If we know the minimum architecture at compile time, avoid CPU detection.
+ #if defined(WEBRTC_ARCH_X86_FAMILY)
+   // x86 CPU detection required.
+-  if (GetCPUInfo(kAVX2)) {
++  // The AVX2 code is compiled with FMA3 enabled.
++  if (GetCPUInfo(kAVX2) && GetCPUInfo(kFMA3)) {
+     filter =
+         new FIRFilterAVX2(coefficients, coefficients_length, max_input_length);
+   } else if (GetCPUInfo(kSSE2)) {
+diff --git a/webrtc/modules/audio_processing/aec3/aec3_common.cc b/webrtc/modules/audio_processing/aec3/aec3_common.cc
+index 3ba10d5..f99438a 100644
+--- a/webrtc/modules/audio_processing/aec3/aec3_common.cc
++++ b/webrtc/modules/audio_processing/aec3/aec3_common.cc
+@@ -20,7 +20,8 @@ namespace webrtc {
+ 
+ Aec3Optimization DetectOptimization() {
+ #if defined(WEBRTC_ARCH_X86_FAMILY)
+-  if (GetCPUInfo(kAVX2) != 0) {
++  // The AVX2 code is compiled with FMA3 enabled.
++  if (GetCPUInfo(kAVX2) != 0 && GetCPUInfo(kFMA3) != 0) {
+     return Aec3Optimization::kAvx2;
+   } else if (GetCPUInfo(kSSE2) != 0) {
+     return Aec3Optimization::kSse2;
+diff --git a/webrtc/modules/audio_processing/agc2/cpu_features.cc b/webrtc/modules/audio_processing/agc2/cpu_features.cc
+index cced761..b5bd7e3 100644
+--- a/webrtc/modules/audio_processing/agc2/cpu_features.cc
++++ b/webrtc/modules/audio_processing/agc2/cpu_features.cc
+@@ -42,7 +42,8 @@ std::string AvailableCpuFeatures::ToString() const {
+ AvailableCpuFeatures GetAvailableCpuFeatures() {
+ #if defined(WEBRTC_ARCH_X86_FAMILY)
+   return {/*sse2=*/GetCPUInfo(kSSE2) != 0,
+-          /*avx2=*/GetCPUInfo(kAVX2) != 0,
++          // The AVX2 code is compiled with FMA3 enabled.
++          /*avx2=*/GetCPUInfo(kAVX2) != 0 && GetCPUInfo(kFMA3) != 0,
+           /*neon=*/false};
+ #elif defined(WEBRTC_HAS_NEON)
+   return {/*sse2=*/false,
+-- 
+2.56.1
+
