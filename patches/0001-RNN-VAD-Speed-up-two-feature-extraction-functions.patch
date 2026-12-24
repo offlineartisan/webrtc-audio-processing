@@ -1,0 +1,79 @@
+From 288e9a2b1c1e4e43c048e352e1997f9184d301ad Mon Sep 17 00:00:00 2001
+From: offlineartisan <nick@offlineartisan.com>
+Date: Wed, 23 Dec 2026 19:22:04 -0800
+Subject: [PATCH] RNN VAD: Speed up two feature extraction functions
+
+ComputeAutoCorrelation() computed one lag at a time. The additions of a sum
+have to be done in order, so that each one waited for the previous one. Update
+the sums for the five lags in one pass, since they are independent.
+
+SpectralCorrelator::ComputeCrossCorrelation() updated the output array for
+each FFT coefficient. Use local variables for the sums.
+
+The order of the additions in each sum is the same, and so are the results.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ .../audio_processing/agc2/rnn_vad/lp_residual.cc   | 14 +++++++++++++-
+ .../agc2/rnn_vad/spectral_features_internal.cc     | 11 +++++++----
+ 2 files changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/webrtc/modules/audio_processing/agc2/rnn_vad/lp_residual.cc b/webrtc/modules/audio_processing/agc2/rnn_vad/lp_residual.cc
+index 484bfba..4d023f5 100644
+--- a/webrtc/modules/audio_processing/agc2/rnn_vad/lp_residual.cc
++++ b/webrtc/modules/audio_processing/agc2/rnn_vad/lp_residual.cc
+@@ -30,9 +30,21 @@ void ComputeAutoCorrelation(
+     rtc::ArrayView<float, kNumLpcCoefficients> auto_corr) {
+   constexpr int max_lag = auto_corr.size();
+   RTC_DCHECK_LT(max_lag, x.size());
++  // Each sum has to be computed in order, but the sums for different lags are
++  // independent. Update all of them in one pass over `x`.
++  const int common_size = static_cast<int>(x.size()) - (max_lag - 1);
++  const float* const x_p = x.data();
++  std::array<float, max_lag> sum{};
++  for (int i = 0; i < common_size; ++i) {
++    for (int lag = 0; lag < max_lag; ++lag) {
++      sum[lag] += x_p[i] * x_p[i + lag];
++    }
++  }
++  // Add the last products, which only exist for the smaller lags.
+   for (int lag = 0; lag < max_lag; ++lag) {
+     auto_corr[lag] =
+-        std::inner_product(x.begin(), x.end() - lag, x.begin() + lag, 0.f);
++        std::inner_product(x.begin() + common_size, x.end() - lag,
++                           x.begin() + common_size + lag, sum[lag]);
+   }
+ }
+ 
+diff --git a/webrtc/modules/audio_processing/agc2/rnn_vad/spectral_features_internal.cc b/webrtc/modules/audio_processing/agc2/rnn_vad/spectral_features_internal.cc
+index a10b0f7..51898e7 100644
+--- a/webrtc/modules/audio_processing/agc2/rnn_vad/spectral_features_internal.cc
++++ b/webrtc/modules/audio_processing/agc2/rnn_vad/spectral_features_internal.cc
+@@ -107,17 +107,20 @@ void SpectralCorrelator::ComputeCrossCorrelation(
+   RTC_DCHECK_EQ(y[1], 0.f) << "The Nyquist coefficient must be zeroed.";
+   constexpr auto kOpusScaleNumBins24kHz20ms = GetOpusScaleNumBins24kHz20ms();
+   int k = 0;  // Next Fourier coefficient index.
+-  cross_corr[0] = 0.f;
++  float current_band = 0.f;
+   for (int i = 0; i < kOpusBands24kHz - 1; ++i) {
+-    cross_corr[i + 1] = 0.f;
++    float next_band = 0.f;
+     for (int j = 0; j < kOpusScaleNumBins24kHz20ms[i]; ++j) {  // Band size.
+       const float v = x[2 * k] * y[2 * k] + x[2 * k + 1] * y[2 * k + 1];
+       const float tmp = weights_[k] * v;
+-      cross_corr[i] += v - tmp;
+-      cross_corr[i + 1] += tmp;
++      current_band += v - tmp;
++      next_band += tmp;
+       k++;
+     }
++    cross_corr[i] = current_band;
++    current_band = next_band;
+   }
++  cross_corr[kOpusBands24kHz - 1] = current_band;
+   cross_corr[0] *= 2.f;  // The first band only gets half contribution.
+   RTC_DCHECK_EQ(k, kFrameSize20ms24kHz / 2);  // Nyquist coefficient never used.
+ }
+-- 
+2.56.1
+
