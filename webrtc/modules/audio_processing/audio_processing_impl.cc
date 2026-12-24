@@ -707,9 +707,13 @@ void AudioProcessingImpl::ApplyConfig(const AudioProcessing::Config& config) {
 
   config_ = config;
 
+  const bool echo_controller_was_enabled =
+      capture_nonlocked_.echo_controller_enabled;
   if (aec_config_changed) {
     InitializeEchoController();
   }
+  const bool echo_controller_enabled_changed =
+      capture_nonlocked_.echo_controller_enabled != echo_controller_was_enabled;
 
   if (ns_config_changed) {
     InitializeNoiseSuppressor();
@@ -738,7 +742,10 @@ void AudioProcessingImpl::ApplyConfig(const AudioProcessing::Config& config) {
 
   // Reinitialization must happen after all submodule configuration to avoid
   // additional reinitializations on the next capture / render processing call.
-  if (pipeline_config_changed) {
+  // The render processing format depends on whether the echo controller is
+  // enabled. It must be updated before the next render call, since that call
+  // passes the render buffer to the echo controller.
+  if (pipeline_config_changed || echo_controller_enabled_changed) {
     InitializeLocked(formats_.api_format);
   }
 }
