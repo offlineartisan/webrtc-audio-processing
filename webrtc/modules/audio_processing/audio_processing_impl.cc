@@ -1498,11 +1498,13 @@ int AudioProcessingImpl::ProcessCaptureStreamLocked() {
     submodules_.capture_levels_adjuster->ApplyPostLevelAdjustment(
         *capture_buffer);
 
-    if (config_.capture_level_adjustment.analog_mic_gain_emulation.enabled) {
+    if (config_.capture_level_adjustment.analog_mic_gain_emulation.enabled &&
+        capture_.recommended_input_volume.has_value()) {
       // If the input volume emulation is used, retrieve the recommended input
       // volume and set that to emulate the input volume on the next processed
-      // audio frame.
-      RTC_DCHECK(capture_.recommended_input_volume.has_value());
+      // audio frame. There may be no recommendation, for example because AGC2
+      // does not run when the capture output is unused. The emulated volume is
+      // then left unchanged.
       submodules_.capture_levels_adjuster->SetAnalogMicGainLevel(
           *capture_.recommended_input_volume);
     }
