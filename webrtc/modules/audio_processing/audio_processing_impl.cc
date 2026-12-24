@@ -536,12 +536,22 @@ void AudioProcessingImpl::InitializeLocked() {
           formats_.api_format.reverse_input_stream().num_frames(),
           formats_.api_format.reverse_output_stream().num_channels(),
           formats_.api_format.reverse_output_stream().num_frames());
+      render_.converter_input = std::make_unique<ChannelBuffer<float>>(
+          formats_.api_format.reverse_input_stream().num_frames(),
+          formats_.api_format.reverse_input_stream().num_channels());
+      render_.converter_output = std::make_unique<ChannelBuffer<float>>(
+          formats_.api_format.reverse_output_stream().num_frames(),
+          formats_.api_format.reverse_output_stream().num_channels());
     } else {
       render_.render_converter.reset(nullptr);
+      render_.converter_input.reset(nullptr);
+      render_.converter_output.reset(nullptr);
     }
   } else {
     render_.render_audio.reset(nullptr);
     render_.render_converter.reset(nullptr);
+    render_.converter_input.reset(nullptr);
+    render_.converter_output.reset(nullptr);
   }
 
   capture_.capture_audio.reset(new AudioBuffer(
@@ -1220,12 +1230,15 @@ int AudioProcessingImpl::ProcessStream(const int16_t* const src,
   }
   RETURN_ON_ERR(ProcessCaptureStreamLocked());
   if (submodule_states_.CaptureMultiBandProcessingPresent() ||
-      submodule_states_.CaptureFullBandProcessingActive()) {
+      submodule_states_.CaptureFullBandProcessingActive() ||
+      input_config != output_config) {
     if (capture_.capture_fullband_audio) {
       capture_.capture_fullband_audio->CopyTo(output_config, dest);
     } else {
       capture_.capture_audio->CopyTo(output_config, dest);
     }
+  } else if (src != dest) {
+    std::copy(src, src + input_config.num_samples(), dest);
   }
 
   if (aec_dump_) {
@@ -1618,8 +1631,34 @@ int AudioProcessingImpl::ProcessReverseStream(const int16_t* const src,
   if (submodule_states_.RenderMultiBandProcessingActive() ||
       submodule_states_.RenderFullBandProcessingActive()) {
     render_.render_audio->CopyTo(output_config, dest);
+  } else if (input_config != output_config) {
+    ConvertRenderStreamFormat(src, input_config, output_config, dest);
+  } else if (src != dest) {
+    std::copy(src, src + input_config.num_samples(), dest);
   }
   return kNoError;
+}
+
+void AudioProcessingImpl::ConvertRenderStreamFormat(
+    const int16_t* const src,
+    const StreamConfig& input_config,
+    const StreamConfig& output_config,
+    int16_t* const dest) {
+  float* const* input = render_.converter_input->channels();
+  for (size_t ch = 0; ch < input_config.num_channels(); ++ch) {
+    for (size_t i = 0; i < input_config.num_frames(); ++i) {
+      input[ch][i] = src[i * input_config.num_channels() + ch];
+    }
+  }
+  float* const* output = render_.converter_output->channels();
+  render_.render_converter->Convert(input, input_config.num_samples(), output,
+                                    output_config.num_samples());
+  for (size_t ch = 0; ch < output_config.num_channels(); ++ch) {
+    for (size_t i = 0; i < output_config.num_frames(); ++i) {
+      dest[i * output_config.num_channels() + ch] =
+          FloatS16ToS16(output[ch][i]);
+    }
+  }
 }
 
 int AudioProcessingImpl::ProcessRenderStreamLocked() {

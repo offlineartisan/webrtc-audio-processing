@@ -28,6 +28,7 @@
 #include "api/audio/audio_processing_statistics.h"
 #include "api/function_view.h"
 #include "api/task_queue/task_queue_base.h"
+#include "common_audio/channel_buffer.h"
 #include "modules/audio_processing/aec3/echo_canceller3.h"
 #include "modules/audio_processing/agc/agc_manager_direct.h"
 #include "modules/audio_processing/agc/gain_control.h"
@@ -312,6 +313,12 @@ class AudioProcessingImpl : public AudioProcessing {
                                  const StreamConfig& output_config)
       RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_render_);
   int ProcessRenderStreamLocked() RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_render_);
+  // Converts interleaved render audio between two different stream formats.
+  void ConvertRenderStreamFormat(const int16_t* const src,
+                                 const StreamConfig& input_config,
+                                 const StreamConfig& output_config,
+                                 int16_t* const dest)
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_render_);
 
   // Collects configuration settings from public and private
   // submodules to be saved as an audioproc::Config message on the
@@ -475,6 +482,9 @@ class AudioProcessingImpl : public AudioProcessing {
     ApmRenderState();
     ~ApmRenderState();
     std::unique_ptr<AudioConverter> render_converter;
+    // Input and output of `render_converter` for the int16 interface.
+    std::unique_ptr<ChannelBuffer<float>> converter_input;
+    std::unique_ptr<ChannelBuffer<float>> converter_output;
     std::unique_ptr<AudioBuffer> render_audio;
   } render_ RTC_GUARDED_BY(mutex_render_);
 
